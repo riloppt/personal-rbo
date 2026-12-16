@@ -7,6 +7,7 @@ import { BottomNav } from './components/layout/BottomNav';
 import { Loading } from './components/ui/Loading';
 import { LoginScreen } from './pages/auth/LoginScreen';
 import { AccessDenied } from './pages/auth/AccessDenied';
+import { MfaEnrollScreen, MfaVerifyScreen, MfaErrorScreen } from './pages/auth/MfaScreens';
 import { Dashboard } from './pages/Dashboard';
 import { Contratos } from './pages/Contratos';
 import { ClientesPage } from './pages/Clientes';
@@ -41,16 +42,33 @@ export default function App() {
   const [profile,     setProfile]     = useState(null);   // rbo_profiles row
   const [permissions, setPermissions] = useState([]);      // rbo_permissions rows
   const [authLoading, setAuthLoading] = useState(true);
+  // Estado MFA, associado ao utilizador a que se refere (nunca reaproveita o estado de outra sessão).
+  // status: 'loading' | 'enroll' | 'verify' | 'ok' | 'error'
+  const [mfa,         setMfa]         = useState({ userId: null, status: 'loading', factorId: null });
   const initialLoadDone = useRef(false);
 
   const theme = buildTheme(accent, darkMode);
 
   // ── Auth ──────────────────────────────────────────────────────────────────
+  // MFA TOTP obrigatório: sessão aal2 → ok; fator verificado → pedir código; sem fator → configurar.
+  // listFactors lê o utilizador no servidor, por isso reflete fatores removidos no painel do Supabase.
+  const checkMfa = useCallback(async (userId) => {
+    const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (aal?.currentLevel === 'aal2') { setMfa({ userId, status: 'ok', factorId: null }); return; }
+    const { data, error } = await sb.auth.mfa.listFactors();
+    if (error) { setMfa({ userId, status: 'error', factorId: null }); return; }
+    const verified = (data?.all || []).find(f => f.factor_type === 'totp' && f.status === 'verified');
+    setMfa(verified
+      ? { userId, status: 'verify', factorId: verified.id }
+      : { userId, status: 'enroll', factorId: null });
+  }, []);
+
   const loadProfile = useCallback(async (userId) => {
     if (!initialLoadDone.current) setAuthLoading(true);
     const [{ data }, { data: perms }] = await Promise.all([
       sb.from("rbo_profiles").select("*").eq("id", userId).single(),
       sb.from("rbo_permissions").select("*"),
+      checkMfa(userId).catch(() => setMfa({ userId, status: 'error', factorId: null })),
     ]);
     setProfile(data || null);
     setPermissions(perms || []);
@@ -60,7 +78,7 @@ export default function App() {
     }
     setAuthLoading(false);
     initialLoadDone.current = true;
-  }, []);
+  }, [checkMfa]);
 
   useEffect(() => {
     sb.auth.getSession().then(({ data: { session } }) => {
@@ -70,12 +88,18 @@ export default function App() {
     });
     const { data: { subscription } } = sb.auth.onAuthStateChange((event, session) => {
       if (event === 'TOKEN_REFRESHED') { setSession(session); return; }
+      if (event === 'MFA_CHALLENGE_VERIFIED') {
+        // Sessão promovida a aal2: só é preciso reavaliar o MFA, não o perfil.
+        setSession(session);
+        if (session) checkMfa(session.user.id).catch(() => setMfa({ userId: session.user.id, status: 'error', factorId: null }));
+        return;
+      }
       setSession(session);
       if (session) loadProfile(session.user.id);
-      else { setProfile(null); setAuthLoading(false); }
+      else { setProfile(null); setMfa({ userId: null, status: 'loading', factorId: null }); setAuthLoading(false); }
     });
     return () => subscription.unsubscribe();
-  }, [loadProfile]);
+  }, [loadProfile, checkMfa]);
 
   // Garante meta viewport + desativa service worker (evita cache desatualizada)
   useEffect(()=>{
@@ -107,6 +131,11 @@ export default function App() {
 
   const currentUserId = session?.user?.id || null;
   const hasPermission = useCallback(chave => checkPermission(profile, permissions, chave), [profile, permissions]);
+  const recheckMfa = useCallback(() => {
+    if (!currentUserId) return;
+    setMfa({ userId: currentUserId, status: 'loading', factorId: null });
+    checkMfa(currentUserId).catch(() => setMfa({ userId: currentUserId, status: 'error', factorId: null }));
+  }, [currentUserId, checkMfa]);
   const visibleNavItems = navItems.filter(item => item.id !== 'definicoes' || hasPermission('access_definicoes'));
 
   const navigate = (id, params = null) => { setPage(id); setPageParams(params); if(isMobile) setSideOpen(false); };
@@ -140,16 +169,26 @@ export default function App() {
     definicoes: <Definicoes currentUserId={currentUserId} profile={profile} accent={accent} onAccentChange={changeAccent}/>,
   };
 
-  // Auth guards
-  if (authLoading) return (
+  // Auth guards: sessão → perfil ativo → MFA (o último antes de mostrar a app)
+  const spinner = (
     <div style={{minHeight:"100vh",background:"#0a1818",display:"flex",alignItems:"center",justifyContent:"center"}}>
+      <style>{"@keyframes spin{to{transform:rotate(360deg);}}"}</style>
       <svg width={32} height={32} viewBox="0 0 24 24" fill="none" stroke="#1a7a7a" strokeWidth="2" strokeLinecap="round" style={{animation:"spin .8s linear infinite"}}>
         <circle cx="12" cy="12" r="10" strokeOpacity=".2"/><path d="M12 2a10 10 0 0 1 10 10"/>
       </svg>
     </div>
   );
-  if (!session) return <ThemeCtx.Provider value={theme}><style>{getGlobalStyle(theme)}</style><LoginScreen/></ThemeCtx.Provider>;
-  if (!profile || !profile.ativo) return <ThemeCtx.Provider value={theme}><style>{getGlobalStyle(theme)}</style><AccessDenied email={session.user.email}/></ThemeCtx.Provider>;
+  const authScreen = content => <ThemeCtx.Provider value={theme}><style>{getGlobalStyle(theme)}</style>{content}</ThemeCtx.Provider>;
+
+  if (authLoading) return spinner;
+  if (!session) return authScreen(<LoginScreen/>);
+  if (!profile || !profile.ativo) return authScreen(<AccessDenied email={session.user.email}/>);
+
+  const mfaStatus = mfa.userId === session.user.id ? mfa.status : 'loading';
+  if (mfaStatus === 'error')  return authScreen(<MfaErrorScreen onRetry={recheckMfa}/>);
+  if (mfaStatus === 'enroll') return authScreen(<MfaEnrollScreen email={session.user.email} onRecheck={recheckMfa}/>);
+  if (mfaStatus === 'verify') return authScreen(<MfaVerifyScreen factorId={mfa.factorId} onRecheck={recheckMfa}/>);
+  if (mfaStatus !== 'ok')     return spinner;
 
   return (
     <ThemeCtx.Provider value={theme}>
